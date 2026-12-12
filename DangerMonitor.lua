@@ -84,6 +84,95 @@ local function IsUnitReallyDeadSafe(unit)
     return true
 end
 
+-- Find a visible unit token for a GUID (target/focus/mouseover/nameplates)
+local function FindUnitTokenByGUID(guid)
+    if not guid or guid == "" then return nil end
+    if UnitTokenFromGUID then
+        local ok, token = pcall(UnitTokenFromGUID, guid)
+        if ok and FW.CanAccess(token) and type(token) == "string" and token ~= "" then
+            return token
+        end
+    end
+    local candidates = { "target", "focus", "mouseover", "pettarget" }
+    for _, u in ipairs(candidates) do
+        if FW.SafeUnitCall(UnitGUID, u) == guid then return u end
+    end
+    if C_NamePlate and C_NamePlate.GetNamePlates then
+        local plates = C_NamePlate.GetNamePlates()
+        if plates then
+            for i = 1, #plates do
+                local plate = plates[i]
+                local u = plate and (plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit))
+                if u and FW.SafeUnitCall(UnitGUID, u) == guid then return u end
+            end
+        end
+    end
+    return nil
+end
+
+-- ============================================================
+-- Hunter Feign Death filter (isolated)
+-- Contract: returns true ONLY when Feign Death is positively detected.
+-- Any error, missing API, hidden value or unseen unit => false,
+-- i.e. the worst case is "Feign Death not detected" = original behavior.
+-- Signal used: the Feign Death buff (spell 5384) on a visible unit.
+-- (UnitIsFeignDeath only works on group members; a feigning hunter shows 0 HP.)
+-- ============================================================
+local FEIGN_DEATH_SPELL_ID = 5384
+local feignDeathName = nil
+
+local function GetFeignDeathName()
+    if feignDeathName then return feignDeathName end
+    local name
+    if C_Spell and C_Spell.GetSpellName then
+        local ok, n = pcall(C_Spell.GetSpellName, FEIGN_DEATH_SPELL_ID)
+        if ok then name = n end
+    end
+    if not name and GetSpellInfo then
+        local ok, n = pcall(GetSpellInfo, FEIGN_DEATH_SPELL_ID)
+        if ok then name = n end
+    end
+    if FW.CanAccess(name) and type(name) == "string" and name ~= "" then
+        feignDeathName = name
+    end
+    return feignDeathName
+end
+
+local function HasFeignDeathAuraRaw(unit)
+    if not unit then return false end
+    local fdName = GetFeignDeathName()
+    if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+        for i = 1, 40 do
+            local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, unit, i, "HELPFUL")
+            if not ok or not aura then break end
+            local sid, name = aura.spellId, aura.name
+            if FW.CanAccess(sid) and sid == FEIGN_DEATH_SPELL_ID then return true end
+            if fdName and FW.CanAccess(name) and name == fdName then return true end
+        end
+        return false
+    end
+    if UnitBuff then
+        for i = 1, 40 do
+            local ok, name, _, _, _, _, _, _, _, _, sid = pcall(UnitBuff, unit, i)
+            if not ok or not name then break end
+            if FW.CanAccess(sid) and sid == FEIGN_DEATH_SPELL_ID then return true end
+            if fdName and FW.CanAccess(name) and name == fdName then return true end
+        end
+    end
+    return false
+end
+
+local function IsFeignDeathConfirmed(snap)
+    if type(snap) ~= "table" then return false end
+    if snap.class and snap.class ~= "HUNTER" then return false end
+    local ok, result = pcall(function()
+        local unit = snap.guid and FindUnitTokenByGUID(snap.guid) or nil
+        if not unit then return false end
+        return HasFeignDeathAuraRaw(unit) == true
+    end)
+    return ok and result == true
+end
+
 local IsEnemyDeadSafe = IsUnitReallyDeadSafe
 
 local function GetUnitHealthSafe(unit)
@@ -865,10 +954,89 @@ local function MarkEnemyEngagedByMe(snap, now)
     end
 end
 
-local function CreditEnemyKill(snap)
+-- ============================================================
+-- Hunter kill guard (isolated)
+-- Hunters can fake a death with Feign Death. Their kills are held for a short
+-- window instead of being recorded immediately:
+--   1) Feign Death buff positively seen on the hunter  => drop
+--   2) Honorable kill message for the hunter          => record now
+--   3) Hunter positively seen alive again in window   => drop
+--   otherwise, when the window ends                    => record
+-- Contract: any error inside the guard falls back to recording the kill
+-- (original behavior). The guard can only delay or drop a hunter kill.
+-- ============================================================
+local HUNTER_GUARD_WINDOW = 15     -- seconds a hunter kill is held
+local hunterPending = {}           -- [key] = { snap, time, commit }
+
+-- true only when the unit is readable, exists and is definitely not dead
+local function IsUnitPositivelyAlive(unit)
+    local ok, exists = pcall(UnitExists, unit)
+    if not ok or FW.IsSecret(exists) or not exists then return false end
+    local ok2, deadFlag = pcall(UnitIsDeadOrGhost, unit)
+    if not ok2 or FW.IsSecret(deadFlag) then return false end
+    return not deadFlag
+end
+
+local function HunterGuardExpire(key, entry)
+    if hunterPending[key] ~= entry then return end
+    hunterPending[key] = nil
+    -- Already recorded meanwhile (e.g. by the honor message) => don't double count
+    local st = enemyCombatState[key]
+    if st and st.lastKillCredit and st.lastKillCredit >= entry.time - 8 then return end
+    entry.commit(entry.snap)
+end
+
+-- Returns true when the guard took over this kill (held or dropped).
+local function HunterGuardIntercept(snap, commit)
+    if snap.class ~= "HUNTER" then return false end
+    local key = snap.key
+    if hunterPending[key] then return true end
+    -- Strategy 1: Feign Death buff visible right now
+    if IsFeignDeathConfirmed(snap) then return true end
+    local st = enemyCombatState[key]
+    if st and st.lastKillCredit and (GetTime() - st.lastKillCredit) < 8 then return true end
+    local entry = { snap = snap, time = GetTime(), commit = commit }
+    hunterPending[key] = entry
+    C_Timer.After(HUNTER_GUARD_WINDOW, function()
+        local ok = pcall(HunterGuardExpire, key, entry)
+        if not ok and hunterPending[key] == entry then
+            hunterPending[key] = nil
+            entry.commit(entry.snap)
+        end
+    end)
+    return true
+end
+
+-- Called by the scanner every time an enemy unit is inspected.
+local function HunterGuardOnEnemySeen(unit, key)
+    local entry = key and hunterPending[key]
+    if not entry or GetTime() <= entry.time then return end
+    -- Strategy 1: Feign Death buff seen while the kill is held
+    -- Strategy 3: hunter is up again shortly after the "death"
+    if HasFeignDeathAuraRaw(unit) or IsUnitPositivelyAlive(unit) then
+        hunterPending[key] = nil
+    end
+end
+
+-- Strategy 2: honorable kill message => record a held hunter kill right away.
+local function HunterGuardConfirm(key)
+    local entry = key and hunterPending[key]
+    if not entry then return false end
+    hunterPending[key] = nil
+    entry.commit(entry.snap)
+    return true
+end
+
+local function CreditEnemyKill(snap, skipHunterGuard)
     if not FW.IsMonitorActive() then return end
     if not snap or not snap.key then return end
     if FW.IsPlayerSelf(nil, snap.key, snap.guid) then return end
+    if not skipHunterGuard then
+        -- Isolated Feign Death filter: only skips on a positive detection; any failure => original behavior
+        if IsFeignDeathConfirmed(snap) then return end
+        local ok, handled = pcall(HunterGuardIntercept, snap, function(s) CreditEnemyKill(s, true) end)
+        if ok and handled then return end
+    end
     local now = GetTime()
     local st = enemyCombatState[snap.key]
     if not st then
@@ -946,6 +1114,7 @@ local function InspectEnemyUnit(unit)
 
     local inCombat = FW.SafeBool(FW.SafeUnitCall(UnitAffectingCombat, unit))
     local dead = IsEnemyDeadSafe(unit)
+    pcall(HunterGuardOnEnemySeen, unit, info.key)
     local hp = GetUnitHealthSafe(unit)
     local prevState = enemyCombatState[info.key]
 
@@ -1193,6 +1362,10 @@ local function MatchEnemyInSnapshot(snap, key, hyphenKey, cleanName, short, clea
     if cleanGuid and snap.guid and snap.guid == cleanGuid then
         return true
     end
+    -- Different known GUID => different character, even if the name matches
+    if cleanGuid and snap.guid and snap.guid ~= "" and snap.guid ~= cleanGuid then
+        return false
+    end
     if key and snap.key == key then
         return true
     end
@@ -1205,8 +1378,13 @@ local function MatchEnemyInSnapshot(snap, key, hyphenKey, cleanName, short, clea
                 return true
             end
         end
-        if snap.name and (snap.name == short or snap.name == cleanName) then
-            return true
+        -- First-name-only match is allowed only when the source gave no last name/realm,
+        -- and only against a snapshot that also has no distinct last name/realm.
+        if snap.name and snap.name == cleanName and not cleanName:find("[%-%s]") then
+            local snapRealm = snap.realm
+            if not snapRealm or snapRealm == "" or snapRealm == FW.GetMyRealm() then
+                return true
+            end
         end
     end
     return false
@@ -2382,7 +2560,12 @@ function FW.InitDangerMonitor()
                     local snap = st.snapshot
                     if snap and snap.name and snap.name ~= "" and st.lastEngagedByMe and (now - st.lastEngagedByMe) <= 15 then
                         if arg1:find(snap.name, 1, true) then
-                            CreditEnemyKill(snap)
+                            -- Honor is never awarded for Feign Death: record immediately,
+                            -- releasing a held hunter kill if there is one.
+                            local ok, done = pcall(HunterGuardConfirm, snap.key)
+                            if not (ok and done) then
+                                CreditEnemyKill(snap, true)
+                            end
                             break
                         end
                     end

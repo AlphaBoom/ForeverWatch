@@ -2,7 +2,7 @@ local ADDON_NAME, FW = ...
 _G.ForeverWatch = FW
 local L = FW.L
 
-FW.version = "0.3.1"
+FW.version = "0.3.2"
 FW.prefix = "|cffFFD100[Forever|r|cffFF4444Watch]|r "
 
 -- Selectable crisp tag badge icon styles (HD Forever 16001 atlases & textures)
@@ -499,6 +499,28 @@ function FW.RebuildIndexes()
     end
 end
 
+-- Short-name (first name only) fallback is only safe when the caller did not
+-- supply a last name / realm. Otherwise "Bob Smith" would match "Bob Jones".
+function FW.CanUseShortNameFallback(nameOrKey, explicitRealm)
+    if FW.CanAccess(explicitRealm) and type(explicitRealm) == "string" and FW.Trim(explicitRealm) ~= "" then
+        return false
+    end
+    if type(nameOrKey) ~= "string" then return false end
+    local clean = FW.Trim(nameOrKey:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+    if clean:find("[%-%s]") then
+        return false
+    end
+    return true
+end
+
+-- A record known to belong to a different GUID is a different character.
+function FW.GuidConflicts(rec, guid)
+    if not rec or not guid or not FW.CanAccess(guid) or type(guid) ~= "string" or guid == "" then
+        return false
+    end
+    return type(rec.guid) == "string" and rec.guid ~= "" and rec.guid ~= guid
+end
+
 function FW.FindEnemyRecord(nameOrKey, guid, explicitRealm)
     if not ForeverWatchDB then return nil, nil end
     if guid and FW.CanAccess(guid) then
@@ -524,10 +546,11 @@ function FW.FindEnemyRecord(nameOrKey, guid, explicitRealm)
                 return ForeverWatchDB.enemies[spaceKey], spaceKey
             end
         end
-        if short and FW.shortNameToEnemyKey[short] then
+        if short and FW.CanUseShortNameFallback(nameOrKey, explicitRealm) and FW.shortNameToEnemyKey[short] then
             local sk = FW.shortNameToEnemyKey[short]
-            if ForeverWatchDB.enemies[sk] then
-                return ForeverWatchDB.enemies[sk], sk
+            local srec = ForeverWatchDB.enemies[sk]
+            if srec and not FW.GuidConflicts(srec, guid) then
+                return srec, sk
             end
         end
     end
@@ -559,10 +582,11 @@ function FW.FindTagRecord(nameOrKey, guid, explicitRealm)
                 return ForeverWatchDB.tags[spaceKey], spaceKey
             end
         end
-        if short and FW.shortNameToTagKey[short] then
+        if short and FW.CanUseShortNameFallback(nameOrKey, explicitRealm) and FW.shortNameToTagKey[short] then
             local sk = FW.shortNameToTagKey[short]
-            if ForeverWatchDB.tags[sk] then
-                return ForeverWatchDB.tags[sk], sk
+            local srec = ForeverWatchDB.tags[sk]
+            if srec and not FW.GuidConflicts(srec, guid) then
+                return srec, sk
             end
         end
     end
@@ -724,10 +748,11 @@ function FW.FindPvPEnemyStats(nameOrKey, guid, explicitRealm)
                 return byEnemy[spaceKey], spaceKey
             end
         end
-        if short and FW.shortNameToPvPKey[short] then
+        if short and FW.CanUseShortNameFallback(nameOrKey, explicitRealm) and FW.shortNameToPvPKey[short] then
             local sk = FW.shortNameToPvPKey[short]
-            if byEnemy[sk] then
-                return byEnemy[sk], sk
+            local srec = byEnemy[sk]
+            if srec and not FW.GuidConflicts(srec, guid) then
+                return srec, sk
             end
         end
     end
